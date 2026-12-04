@@ -96,6 +96,8 @@ test("edge config reads the environment", () => {
   assert.equal(edgeConfig({}).fallback, null);
   assert.equal(edgeConfig({}).refreshMs, 30_000, "probe every 30 s by default");
   assert.equal(edgeConfig({}).headersTimeoutMs, 4_500);
+  assert.equal(edgeConfig({}).appWaitMs, 700);
+  assert.equal(edgeConfig({ C0MPUTE_APP_WAIT_MS: "250" }).appWaitMs, 250);
   assert.equal(edgeConfig({}).probeTimeoutMs, 4_000);
   const behind = edgeConfig({ EDGE_PROXY_PROTOCOL: "1", EDGE_FALLBACK: "127.0.0.1:8444" });
   assert.equal(behind.proxyProtocol, true);
@@ -770,6 +772,82 @@ test("a name pointed at a c0mpute app serves the app, every method, body and all
   assert.deepEqual(await call("GET", "blue.eggs", "/"), { status: 200, text: "static" });
   assert.equal(asked.at(-1)!.url, `http://g1:7777/s/${SITE}/`);
   assert.equal((await call("POST", "blue.eggs", "/", "x")).status, 405);
+});
+
+test("a static site is not held up by a gateway that is slow to say it is not an app", async (t) => {
+  const APP = "a4188f880e3f3b5383b5";
+  const sites = { site: async (name: string) => (name === "demo.killer" ? APP : name === "blue.eggs" ? SITE : null) };
+  let lookups = 0;
+  let release!: () => void;
+  const slow = new Promise<void>((r) => { release = r; });
+  const handler = createEdgeHandler({
+    sites,
+    appWaitMs: 40,
+    gateways: { pick: () => ["http://g1:7777", "http://g2:7777"], succeeded: () => {}, failed: () => {} },
+    fetchImpl: (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith(`/apps/v1/apps/${APP}`)) return Response.json({ app: { app_id: APP } });
+      if (url.includes("/apps/v1/apps/")) {
+        lookups++;
+        // "Not an app" takes the gateway a long time: it asks the network first.
+        await slow;
+        return Response.json({ error: "no such app" }, { status: 404 });
+      }
+      if (url.includes(`/a/${APP}/`)) return new Response("app", { status: 200, headers: { "content-type": "text/plain" } });
+      return new Response("static", { status: 200, headers: { "content-type": "text/plain" } });
+    }) as typeof fetch,
+  });
+  const srv = await listen((req, res) => { void handler(req, res); });
+  t.after(() => { release(); srv.server.close(); });
+  const port = Number(new URL(srv.url).port);
+  // fetch() will not send a Host of our choosing, so these go out by hand.
+  const get = (host: string) => new Promise<{ text: string; ms: number }>((resolve, reject) => {
+    const at = Date.now();
+    const req = httpRequest({ host: "127.0.0.1", port, method: "GET", path: "/", headers: { host } }, (res) => {
+      let text = ""; res.on("data", (d) => { text += d; }); res.on("end", () => resolve({ text, ms: Date.now() - at }));
+    });
+    req.on("error", reject); req.end();
+  });
+
+  // First visit: served as a site after the short wait, not after the gateway's answer.
+  const first = await get("blue.eggs");
+  assert.equal(first.text, "static");
+  assert.ok(first.ms < 1000, `first request took ${first.ms} ms`);
+  assert.equal(lookups, 2, "both gateways were asked at once");
+  // While that answer is still out, later requests neither wait nor ask again.
+  const second = await get("blue.eggs");
+  assert.equal(second.text, "static");
+  assert.ok(second.ms < 40 + 200, `second request took ${second.ms} ms`);
+  assert.equal(lookups, 2);
+  // An app is answered at once by the gateway that runs it, and served as an app.
+  assert.equal((await get("demo.killer")).text, "app");
+});
+
+test("no gateway answers the app question: the name is a site, and the question is not asked on every request", async (t) => {
+  const sites = { site: async () => SITE };
+  let lookups = 0;
+  const handler = createEdgeHandler({
+    sites,
+    gateways: { pick: () => ["http://g1:7777"], succeeded: () => {}, failed: () => {} },
+    fetchImpl: (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("/apps/v1/apps/")) { lookups++; throw new Error("connect ECONNREFUSED"); }
+      return new Response("static", { status: 200, headers: { "content-type": "text/plain" } });
+    }) as typeof fetch,
+  });
+  const srv = await listen((req, res) => { void handler(req, res); });
+  t.after(() => srv.server.close());
+  const port = Number(new URL(srv.url).port);
+  // fetch() will not send a Host of our choosing, so these go out by hand.
+  const get = (host: string) => new Promise<{ text: string; ms: number }>((resolve, reject) => {
+    const at = Date.now();
+    const req = httpRequest({ host: "127.0.0.1", port, method: "GET", path: "/", headers: { host } }, (res) => {
+      let text = ""; res.on("data", (d) => { text += d; }); res.on("end", () => resolve({ text, ms: Date.now() - at }));
+    });
+    req.on("error", reject); req.end();
+  });
+  for (let i = 0; i < 4; i++) assert.equal((await get("blue.eggs")).text, "static");
+  assert.equal(lookups, 1);
 });
 
 test("a gateway that comes back mid-retry serves the request", async () => {
