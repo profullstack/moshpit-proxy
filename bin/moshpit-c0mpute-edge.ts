@@ -44,6 +44,9 @@ export function edgeConfig(env: Record<string, string | undefined> = process.env
     probeTimeoutMs: int(env.C0MPUTE_PROBE_TIMEOUT_MS, 4000),
     // How long a gateway may take to start answering before the next is tried.
     headersTimeoutMs: int(env.C0MPUTE_HEADERS_TIMEOUT_MS, 4500),
+    // How long a request for an id not classified yet waits to learn whether it is an app
+    // before it is served as a static site (the answer is taken when it arrives).
+    appWaitMs: int(env.C0MPUTE_APP_WAIT_MS, 700),
     // Last good copy of every page, served stale when every gateway is down.
     // On disk so it survives a restart of the edge; "off" keeps it in memory only.
     staleDir: env.EDGE_STALE_DIR === "off" ? null : env.EDGE_STALE_DIR || `${env.EDGE_CERT_DIR || "/var/lib/moshpit/c0mpute-edge"}/stale`,
@@ -73,7 +76,7 @@ async function main() {
   const sites = new SiteLookup({ registryBase: cfg.registryBase });
   const certs = new CertStore({ dir: cfg.certDir, registryBase: cfg.registryBase, apiKey: cfg.apiKey, log });
   await startEdge({ sites, gateways, certs, host: cfg.host, httpsPort: cfg.httpsPort, httpPort: cfg.httpPort,
-    proxyProtocol: cfg.proxyProtocol, fallback: cfg.fallback, lastGood, chunks, seqs, verifyAll: cfg.verifyAll, headersTimeoutMs: cfg.headersTimeoutMs, log });
+    proxyProtocol: cfg.proxyProtocol, fallback: cfg.fallback, lastGood, chunks, seqs, verifyAll: cfg.verifyAll, headersTimeoutMs: cfg.headersTimeoutMs, appWaitMs: cfg.appWaitMs, log });
   log(`[edge] serving c0mpute sites on https :${cfg.httpsPort}${cfg.httpPort ? ` and http :${cfg.httpPort}` : ""}; ${gateways.size} gateway(s) known (${gateways.pick(64).filter((g) => gateways.isUp(g)).length} up), probed every ${cfg.refreshMs / 1000} s${cfg.fallback ? `; other names to ${cfg.fallback.host}:${cfg.fallback.port}` : ""}`);
 }
 

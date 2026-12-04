@@ -735,6 +735,15 @@ export interface EdgeHandlerOptions {
    * a dead or unreachable gateway never costs a visitor more than that.
    */
   headersTimeoutMs?: number;
+  /**
+   * How long a request for an id the edge has not classified yet waits to
+   * learn whether it is an app. Past that it is served as a static site and
+   * the answer is taken when it arrives. Default 700 ms: a gateway answers
+   * for an app it runs in a few ms, but can take many seconds to say an id is
+   * NOT an app (it asks the network first), and that wait must not sit in
+   * front of every static site.
+   */
+  appWaitMs?: number;
   attempts?: number;
   /** Extra rounds over the gateways after the first fails, Fibonacci spaced. Default 6 (~10 s, a gateway restart). */
   retries?: number;
@@ -869,6 +878,7 @@ export function createEdgeHandler(opts: EdgeHandlerOptions) {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? 10_000;
   const headersTimeoutMs = opts.headersTimeoutMs ?? 4_500;
+  const appWaitMs = opts.appWaitMs ?? 700;
   const attempts = opts.attempts ?? 3;
   const retries = opts.retries ?? 6;
   const delays = fibonacciDelays(retries, opts.retryBaseMs ?? 500, 10_000);
@@ -901,25 +911,62 @@ export function createEdgeHandler(opts: EdgeHandlerOptions) {
   };
   // Whether an id is a c0mpute app, as our own gateways answer /apps/v1/apps/<id>;
   // kept 5 min for an app, 1 min for a site (an app deployed under a name shows up soon).
+  //
+  // The answer is never waited for more than appWaitMs. A gateway says "yes"
+  // for an app it runs at once, but "no" can take 6 to 14 s, and asked in
+  // front of every request with the headers timeout that was three timeouts
+  // per page load, with nothing kept because no gateway ever answered in time.
+  // So: every gateway is asked at once with the full timeout, a request that
+  // cannot wait is served as a site, and an answer past its date is used while
+  // a fresh one is fetched behind it.
   const appKinds = new Map<string, { app: boolean; until: number }>();
+  const appLookups = new Map<string, Promise<boolean | null>>();
+  const askGateways = (id: string): Promise<boolean | null> => {
+    const running = appLookups.get(id);
+    if (running) return running;
+    const gws = opts.gateways.pick(64, id).filter(trusted).slice(0, attempts);
+    const one = async (gw: string): Promise<boolean> => {
+      const r = await fetchQuick(`${gw}/apps/v1/apps/${id}`, { headers: { accept: "application/json" } }, timeoutMs, timeoutMs);
+      // Only the gateway's own answer about this very id counts: {"app": {"app_id": id, ...}}.
+      const answer = r.status === 200 ? await r.json().catch(() => null) as { app?: { app_id?: unknown } } | null : (await r.body?.cancel(), null);
+      if (r.status !== 200 && r.status !== 404) throw new Error(`status ${r.status}`);
+      return answer?.app?.app_id === id;
+    };
+    // The first gateway to answer decides; null when none did.
+    const lookup = (gws.length ? Promise.any(gws.map(one)) : Promise.reject(new Error("no gateway")))
+      .then((app) => {
+        appKinds.set(id, { app, until: now() + (app ? 300_000 : 60_000) });
+        return app as boolean | null;
+      })
+      .catch(() => {
+        // Nobody answered. Keep what was known (or "a site") briefly, so the
+        // next requests do not each start the same doomed round.
+        appKinds.set(id, { app: appKinds.get(id)?.app ?? false, until: now() + 15_000 });
+        return null;
+      })
+      .finally(() => appLookups.delete(id));
+    appLookups.set(id, lookup);
+    return lookup;
+  };
   const isApp = async (id: string): Promise<boolean> => {
     const known = appKinds.get(id);
     if (known && known.until > now()) return known.app;
-    for (const gw of opts.gateways.pick(64, id).filter(trusted).slice(0, attempts)) {
-      try {
-        const r = await fetchQuick(`${gw}/apps/v1/apps/${id}`, { headers: { accept: "application/json" } }, headersTimeoutMs, timeoutMs);
-        // Only the gateway's own answer about this very id counts: {"app": {"app_id": id, ...}}.
-        const answer = r.status === 200 ? await r.json().catch(() => null) as { app?: { app_id?: unknown } } | null : (await r.body?.cancel(), null);
-        if (r.status === 200 || r.status === 404) {
-          const app = answer?.app?.app_id === id;
-          appKinds.set(id, { app, until: now() + (app ? 300_000 : 60_000) });
-          return app;
-        }
-      } catch {
-        // the next gateway
-      }
+    const lookup = askGateways(id);
+    // An old answer is still the best guess; the new one lands behind this request.
+    if (known) return known.app;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const waited = await Promise.race([
+      lookup,
+      new Promise<"late">((resolve) => { timer = setTimeout(() => resolve("late"), appWaitMs); }),
+    ]);
+    clearTimeout(timer);
+    if (waited === "late") {
+      // Serve it as a site now. If the answer turns out to be "app" it replaces
+      // this within seconds; until then later requests do not wait again.
+      if (!appKinds.has(id)) appKinds.set(id, { app: false, until: now() + 60_000 });
+      return false;
     }
-    return false;
+    return waited ?? appKinds.get(id)?.app ?? false;
   };
 
   return async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
