@@ -438,11 +438,17 @@ export class GatewayPool {
     return Promise.all([...this.trusted].filter((u) => this.states.has(u)).map((u) => this.probePair(u, id)));
   }
 
-  /** Probe every watched id through every one of our gateways, a few at a time. */
+  /**
+   * Probe every watched id through every one of our gateways, a few at a
+   * time. A gateway whose /healthz failed is skipped: it is out for every app
+   * anyway, and HEADs that each wait out the timeout would only delay the
+   * round (its apps are probed again in the round after it answers).
+   */
   async probeAll(): Promise<void> {
     this.prune();
     const jobs: Array<[string, string]> = [];
-    for (const id of this.watched.keys()) for (const url of this.trusted) if (this.states.has(url)) jobs.push([url, id]);
+    const live = [...this.trusted].filter((u) => this.states.get(u)?.healthy);
+    for (const id of this.watched.keys()) for (const url of live) jobs.push([url, id]);
     let next = 0;
     const worker = async () => { while (next < jobs.length) { const [u, id] = jobs[next++]; await this.probePair(u, id); } };
     await Promise.all(Array.from({ length: Math.min(this.probeConcurrency, jobs.length) }, worker));
