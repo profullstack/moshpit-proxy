@@ -315,6 +315,10 @@ export class GatewayPool {
       if (was) this.log(`[edge] ${this.label(id)} via ${url}: DOWN${why ? ` (${why})` : ""}, out of rotation for this app`);
       this.noteAllDown(id);
       this.recheckSoon(url, id, p.downUntil - this.now());
+      // No answer at all (not an HTTP status): the gateway itself may be gone.
+      // Check its /healthz now, so a dead gateway leaves the rotation for every
+      // app at once rather than costing one visitor per app until the next round.
+      if (!/(^|: )(HEAD )?\d{3}$/.test(why)) this.checkSoon(url);
       return;
     }
     const s = this.states.get(url);
@@ -453,6 +457,16 @@ export class GatewayPool {
     const worker = async () => { while (next < jobs.length) { const [u, id] = jobs[next++]; await this.probePair(u, id); } };
     await Promise.all(Array.from({ length: Math.min(this.probeConcurrency, jobs.length) }, worker));
     this.lastRoundAt = this.now();
+  }
+
+  private checking = new Set<string>();
+
+  /** One /healthz of `url` now (one at a time per gateway), once probes run. */
+  private checkSoon(url: string): void {
+    const s = this.states.get(url);
+    if (!s || !this.probing || !this.trusted.has(url) || !s.healthy || this.checking.has(url)) return;
+    this.checking.add(url);
+    void this.check(s).finally(() => this.checking.delete(url));
   }
 
   /** After a request benches a pair, look again when its back-off runs out rather than wait for the round. */

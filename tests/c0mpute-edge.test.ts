@@ -404,6 +404,26 @@ test("a gateway down at /healthz is not probed per app, so a blackholed gateway 
   }
 });
 
+test("a request that gets no answer at all re-checks the gateway, which then leaves the rotation for every app", async () => {
+  let g2Alive = true;
+  const pool = new GatewayPool({
+    seeds: ["http://g1:7777", "http://g2:7777"],
+    fetchImpl: poolFetch((url) => (url.startsWith("http://g2") && !g2Alive ? null : 200)),
+  });
+  await pool.start(3_600_000);
+  try {
+    g2Alive = false;
+    pool.failed("http://g2:7777", APP_A, "503");
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(pool.isUp("http://g2:7777", APP_B), true, "an HTTP status is the app's trouble, not the gateway's");
+    pool.failed("http://g2:7777", APP_A, "no answer in 4500 ms");
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(pool.isUp("http://g2:7777", APP_B), false, "no answer: /healthz checked at once, and it is down for B too");
+  } finally {
+    pool.stop();
+  }
+});
+
 test("per-app probe times order the gateways for that app", async () => {
   let clock = 0;
   const pool = new GatewayPool({
