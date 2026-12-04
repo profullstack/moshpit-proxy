@@ -276,9 +276,25 @@ browser --TLS (Moshpit CA leaf)--> edge --HTTP--> any healthy c0mpute gateway --
 - `https://blue.eggs/path` becomes `/s/<site_id>/path` on the fastest healthy
   gateway, failing over to the next on a refused connection, a timeout or a 5xx.
   Gateways come from `C0MPUTE_GATEWAYS` and from the public node list (nodes
-  that announce a gateway URL), re-checked every minute; the last good list is
+  that announce a gateway URL), re-checked every 30 s; the last good list is
   kept when discovery fails. No c0mpute server is on the path: any gateway can
   serve any site.
+- Only gateways that are up rotate, and "up" is per app. Every round
+  (`C0MPUTE_REFRESH_SECONDS`, 30 s, jittered) the edge checks each gateway's
+  `/healthz` and sends a `HEAD /a/<app>/` (`/s/<site>/` for a static site)
+  through each of our gateways for every name it served in the last day (500 at
+  most), 4 s timeout, 8 at a time. A gateway that answers /healthz but cannot
+  reach one app's primary (502-504 or no answer) is out of rotation for that app
+  only; a request that fails the same way benches the pair at once and it is
+  re-probed when its back-off runs out. A benched gateway rejoins by itself on
+  its next good probe. When no gateway is up for an app the benched ones are
+  still tried as a last resort (and the edge logs `EVERY gateway is down`).
+  Among the gateways that are up, the fastest for that app take turns. A
+  gateway that has not started answering in 4.5 s
+  (`C0MPUTE_HEADERS_TIMEOUT_MS`) is left for the next; the last one tried
+  gets the full timeout, and so does any app request that is not a read.
+  `curl http://127.0.0.1:$EDGE_HTTP_PORT/.edge/health` (local callers only)
+  lists the gateway and gateway-by-app state as JSON.
 - Only our own gateways (`C0MPUTE_GATEWAYS`, `C0MPUTE_TRUSTED_GATEWAYS`) are
   proxied as they answer. Any c0mpute node can announce a gateway, so a
   discovered one is a stranger's and gives only verified reads: the edge asks it
@@ -311,6 +327,9 @@ browser --TLS (Moshpit CA leaf)--> edge --HTTP--> any healthy c0mpute gateway --
 | `C0MPUTE_TRUSTED_GATEWAYS` | | more gateways of ours, served without verification |
 | `C0MPUTE_VERIFY_ALL` | off | `1`: verify our own gateways too |
 | `EDGE_CHUNK_DIR` | `$EDGE_CERT_DIR/chunks` | verified chunk cache (1 GiB); `off` disables |
+| `C0MPUTE_REFRESH_SECONDS` | `30` | probe round: /healthz plus a HEAD per gateway and recent app |
+| `C0MPUTE_PROBE_TIMEOUT_MS` | `4000` | one probe's timeout |
+| `C0MPUTE_HEADERS_TIMEOUT_MS` | `4500` | how long a gateway may take to start answering before the next is tried |
 | `C0MPUTE_NODES_URL` | `https://c0mpute.com/api/nodes` | gateway discovery; empty disables |
 | `EDGE_CERT_DIR` | `/var/lib/moshpit/c0mpute-edge` | |
 | `EDGE_HTTPS_PORT` / `EDGE_HTTP_PORT` | `443` / `80` | `EDGE_HTTP_PORT=0` disables http |
