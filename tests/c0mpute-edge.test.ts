@@ -380,6 +380,30 @@ test("a gateway that fails /healthz is out for every app until it answers again"
   }
 });
 
+test("a gateway down at /healthz is not probed per app, so a blackholed gateway does not slow the round", async () => {
+  let g2Alive = true;
+  const seen: Array<{ url: string; method: string }> = [];
+  const pool = new GatewayPool({
+    seeds: ["http://g1:7777", "http://g2:7777"],
+    fetchImpl: poolFetch((url) => (url.startsWith("http://g2") && !g2Alive ? null : 200), seen),
+  });
+  await pool.start(3_600_000);
+  try {
+    pool.watch(APP_A, "blue.eggs", "app");
+    g2Alive = false;
+    await pool.refresh();
+    seen.length = 0;
+    await pool.probeAll();
+    assert.deepEqual(seen.map((r) => r.url), [`http://g1:7777/a/${APP_A}/`]);
+    g2Alive = true;
+    await pool.refresh();
+    await pool.probeAll();
+    assert.ok(pool.isUp("http://g2:7777", APP_A), "back once /healthz answers");
+  } finally {
+    pool.stop();
+  }
+});
+
 test("per-app probe times order the gateways for that app", async () => {
   let clock = 0;
   const pool = new GatewayPool({
