@@ -94,6 +94,9 @@ test("edge config reads the environment", () => {
   assert.equal(edgeConfig({}).httpsPort, 443);
   assert.equal(edgeConfig({}).proxyProtocol, false);
   assert.equal(edgeConfig({}).fallback, null);
+  assert.equal(edgeConfig({}).refreshMs, 30_000, "probe every 30 s by default");
+  assert.equal(edgeConfig({}).headersTimeoutMs, 4_500);
+  assert.equal(edgeConfig({}).probeTimeoutMs, 4_000);
   const behind = edgeConfig({ EDGE_PROXY_PROTOCOL: "1", EDGE_FALLBACK: "127.0.0.1:8444" });
   assert.equal(behind.proxyProtocol, true);
   assert.deepEqual(behind.fallback, { host: "127.0.0.1", port: 8444 });
@@ -251,6 +254,258 @@ test("a failed discovery keeps the gateways already known", async () => {
   });
   await pool.refresh();
   assert.deepEqual(pool.pick(), ["http://seed:7777"]);
+});
+
+/* ----------------------------------------------- per gateway and app health */
+
+const APP_A = "aaaaaaaaaaaaaaaaaaaa";
+const APP_B = "bbbbbbbbbbbbbbbbbbbb";
+
+/** A fetch for pools: `routes(url, method)` returns a status, or null for a refused connection. */
+function poolFetch(routes: (url: string, method: string) => number | null, seen?: Array<{ url: string; method: string }>): typeof fetch {
+  return (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    seen?.push({ url, method });
+    const status = routes(url, method);
+    if (status === null) throw new Error(`connect ECONNREFUSED ${url}`);
+    return new Response(method === "HEAD" ? null : "x", { status });
+  }) as typeof fetch;
+}
+
+test("a failure benches the gateway for that app only, not for the others", () => {
+  let clock = 1_000_000;
+  const pool = new GatewayPool({ seeds: ["http://g1:7777", "http://g2:7777"], now: () => clock });
+  pool.failed("http://g1:7777", APP_A, "503");
+  for (let i = 0; i < 4; i++) assert.deepEqual(pool.pick(2, APP_A), ["http://g2:7777", "http://g1:7777"], "g1 last for A, still there as a last resort");
+  const fronts = new Set([pool.pick(1, APP_B)[0], pool.pick(1, APP_B)[0]]);
+  assert.equal(fronts.size, 2, "both gateways still rotate for B");
+  assert.equal(pool.isUp("http://g1:7777"), true, "the gateway itself is up");
+  assert.equal(pool.isUp("http://g1:7777", APP_A), false);
+  assert.equal(pool.isUp("http://g1:7777", APP_B), true);
+  // Without probes, a benched pair is tried again once its back-off runs out.
+  clock += 6_000;
+  assert.equal(pool.isUp("http://g1:7777", APP_A), true);
+  pool.succeeded("http://g1:7777", APP_A);
+  assert.equal(pool.isUp("http://g1:7777", APP_A), true);
+});
+
+test("probes HEAD every watched app through every gateway; a dead one sits out until a probe brings it back", async () => {
+  let clock = 1_000_000;
+  const logs: string[] = [];
+  let g1CanReachA = true;
+  const seen: Array<{ url: string; method: string }> = [];
+  const pool = new GatewayPool({
+    seeds: ["http://g1:7777", "http://g2:7777"],
+    now: () => clock,
+    log: (l) => logs.push(l),
+    fetchImpl: poolFetch((url) => {
+      if (url.endsWith("/healthz")) return 200;
+      if (url === `http://g1:7777/a/${APP_A}/`) return g1CanReachA ? 200 : 503;
+      if (url.includes(`/a/${APP_B}/`) || url.includes(`/a/${APP_A}/`)) return 200;
+      if (url.includes(`/s/${SITE}/`)) return 200;
+      return null;
+    }, seen),
+  });
+  await pool.start(3_600_000);
+  try {
+    pool.watch(APP_A, "blue.eggs", "app");
+    pool.watch(APP_B, "red.eggs", "app");
+    pool.watch(SITE, "site.eggs", "site");
+    seen.length = 0;
+    await pool.probeAll();
+    const probes = seen.filter((r) => !r.url.endsWith("/healthz"));
+    assert.equal(probes.length, 6, "3 ids x 2 gateways");
+    assert.ok(probes.every((r) => r.method === "HEAD"), "HEAD, not GET");
+    assert.ok(probes.some((r) => r.url === `http://g2:7777/s/${SITE}/`), "a static site is probed under /s/");
+
+    g1CanReachA = false;
+    await pool.probeAll();
+    assert.equal(pool.isUp("http://g1:7777", APP_A), false, "g1 cannot reach A: out for A");
+    assert.equal(pool.isUp("http://g1:7777", APP_B), true, "still in for B");
+    assert.ok(logs.some((l) => /blue\.eggs .* via http:\/\/g1:7777: DOWN \(probe: HEAD 503\)/.test(l)), logs.join("\n"));
+
+    // Once probes run, a benched gateway is NOT retried with visitors' requests
+    // when its back-off runs out: only a probe brings it back.
+    clock += 10 * 60_000;
+    for (let i = 0; i < 4; i++) assert.deepEqual(pool.pick(1, APP_A), ["http://g2:7777"]);
+
+    g1CanReachA = true;
+    await pool.probeAll();
+    assert.equal(pool.isUp("http://g1:7777", APP_A), true, "auto-vivified by the next probe");
+    assert.ok(logs.some((l) => /blue\.eggs .* via http:\/\/g1:7777: up again/.test(l)));
+    assert.equal(new Set([pool.pick(1, APP_A)[0], pool.pick(1, APP_A)[0]]).size, 2, "and rotates again");
+  } finally {
+    pool.stop();
+  }
+});
+
+test("every gateway down for an app: still picked as a last resort, and said loudly", async () => {
+  const logs: string[] = [];
+  const pool = new GatewayPool({
+    seeds: ["http://g1:7777", "http://g2:7777"],
+    log: (l) => logs.push(l),
+    fetchImpl: poolFetch((url) => (url.endsWith("/healthz") ? 200 : 502)),
+  });
+  await pool.start(3_600_000);
+  try {
+    pool.watch(APP_A, "blue.eggs", "app");
+    await pool.probeAll();
+    assert.equal(pool.pick(2, APP_A).length, 2, "somewhere to go even so");
+    assert.equal(logs.filter((l) => l.includes("EVERY gateway is down") && l.includes("blue.eggs")).length, 1, logs.join("\n"));
+    const snap = pool.snapshot();
+    assert.equal(snap.apps[0].everyGatewayDown, true);
+    assert.deepEqual(snap.apps[0].gateways.map((g) => g.up), [false, false]);
+  } finally {
+    pool.stop();
+  }
+});
+
+test("a gateway that fails /healthz is out for every app until it answers again", async () => {
+  let g2Alive = true;
+  const pool = new GatewayPool({
+    seeds: ["http://g1:7777", "http://g2:7777"],
+    fetchImpl: poolFetch((url) => (url.startsWith("http://g2") && !g2Alive ? null : 200)),
+  });
+  await pool.start(3_600_000);
+  try {
+    g2Alive = false;
+    await pool.refresh();
+    for (let i = 0; i < 3; i++) assert.deepEqual(pool.pick(1, APP_A), ["http://g1:7777"]);
+    g2Alive = true;
+    await pool.refresh();
+    assert.equal(new Set([pool.pick(1, APP_A)[0], pool.pick(1, APP_A)[0]]).size, 2);
+  } finally {
+    pool.stop();
+  }
+});
+
+test("per-app probe times order the gateways for that app", async () => {
+  let clock = 0;
+  const pool = new GatewayPool({
+    seeds: ["http://near:7777", "http://far:7777"],
+    now: () => clock,
+    fetchImpl: (async (input: string | URL | Request) => {
+      const url = String(input);
+      // far reaches app A's primary slowly; both reach B quickly.
+      if (url === `http://far:7777/a/${APP_A}/`) clock += 900;
+      else clock += 10;
+      return new Response(null, { status: 200 });
+    }) as typeof fetch,
+  });
+  pool.watch(APP_A, "blue.eggs", "app");
+  pool.watch(APP_B, "red.eggs", "app");
+  for (const id of [APP_A, APP_B]) for (const g of ["http://near:7777", "http://far:7777"]) await pool.probePair(g, id);
+  for (let i = 0; i < 3; i++) assert.equal(pool.pick(1, APP_A)[0], "http://near:7777");
+  assert.equal(new Set([pool.pick(1, APP_B)[0], pool.pick(1, APP_B)[0]]).size, 2);
+});
+
+test("watched ids are bounded and forgotten a day after their last visit", () => {
+  let clock = 0;
+  const pool = new GatewayPool({ seeds: ["http://g1:7777"], now: () => clock, watchMax: 3 });
+  for (const id of ["a", "b", "c", "d"]) pool.watch(id.repeat(20), `${id}.eggs`, "app");
+  assert.deepEqual(pool.watching(), ["b", "c", "d"].map((x) => x.repeat(20)), "least recently served out first");
+  clock += 23 * 3600_000;
+  pool.watch("b".repeat(20), "b.eggs", "app");
+  clock += 2 * 3600_000;
+  pool.watch("e".repeat(20), "e.eggs", "app");
+  assert.deepEqual(pool.watching(), ["b".repeat(20), "e".repeat(20)]);
+});
+
+test("probes keep to the concurrency cap", async () => {
+  let inFlight = 0, most = 0;
+  const pool = new GatewayPool({
+    seeds: ["http://g1:7777", "http://g2:7777"],
+    probeConcurrency: 3,
+    fetchImpl: (async () => {
+      inFlight++; most = Math.max(most, inFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight--;
+      return new Response(null, { status: 200 });
+    }) as typeof fetch,
+  });
+  for (let i = 0; i < 10; i++) pool.watch(String(i).padStart(20, "0"), `n${i}.eggs`, "app");
+  await pool.probeAll();
+  assert.equal(most, 3);
+});
+
+test("an app request that a gateway cannot serve benches that gateway for that app, and the visitor gets the next one", async (t) => {
+  const APP = APP_A;
+  const routes = (url: string) => {
+    if (url.endsWith("/healthz")) return 200;
+    if (url.includes("/apps/v1/apps/")) return 200;
+    if (url.startsWith(`http://g1:7777/a/${APP}`)) return 503;
+    return 200;
+  };
+  const asked: string[] = [];
+  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    asked.push(url);
+    if (url.includes("/apps/v1/apps/")) return Response.json({ app: { app_id: url.split("/").pop() } });
+    return new Response("ok", { status: routes(url) ?? 500 });
+  }) as typeof fetch;
+  const pool = new GatewayPool({ seeds: ["http://g1:7777", "http://g2:7777"], fetchImpl });
+  const handler = createEdgeHandler({ sites: { site: async () => APP }, gateways: pool, fetchImpl });
+  const srv = await listen((req, res) => { void handler(req, res); });
+  t.after(() => srv.server.close());
+  const port = Number(new URL(srv.url).port);
+  const get = (path = "/") => new Promise<{ status: number; gw: string }>((resolve, reject) => {
+    const req = httpRequest({ host: "127.0.0.1", port, path, headers: { host: "blue.eggs" } }, (res) => {
+      res.resume(); res.on("end", () => resolve({ status: res.statusCode ?? 0, gw: String(res.headers["x-c0mpute-gateway"]) }));
+    });
+    req.on("error", reject); req.end();
+  });
+  for (let i = 0; i < 4; i++) assert.deepEqual(await get(), { status: 200, gw: "g2:7777" });
+  assert.equal(asked.filter((u) => u.startsWith(`http://g1:7777/a/${APP}`)).length, 1, "g1 asked once, then benched for this app");
+  assert.equal(pool.isUp("http://g1:7777"), true, "and only for this app");
+  assert.deepEqual(pool.watching(), [APP], "the app is now probed");
+});
+
+test("a gateway that does not start answering is left after the headers timeout", async (t) => {
+  const hang = await listen(() => { /* never answers */ });
+  const good = await listen((_req, res) => { res.writeHead(200); res.end("ok"); });
+  t.after(() => { hang.server.closeAllConnections?.(); hang.server.close(); good.server.close(); });
+  const handler = createEdgeHandler({
+    sites: { site: async () => SITE },
+    gateways: { pick: () => [hang.url, good.url], succeeded: () => {}, failed: () => {} },
+    headersTimeoutMs: 300,
+    timeoutMs: 10_000,
+  });
+  const srv = await listen((req, res) => { void handler(req, res); });
+  t.after(() => srv.server.close());
+  const port = Number(new URL(srv.url).port);
+  const started = Date.now();
+  const status = await new Promise<number>((resolve, reject) => {
+    const req = httpRequest({ host: "127.0.0.1", port, path: "/", headers: { host: "blue.eggs" } }, (res) => { res.resume(); res.on("end", () => resolve(res.statusCode ?? 0)); });
+    req.on("error", reject); req.end();
+  });
+  const took = Date.now() - started;
+  assert.equal(status, 200);
+  assert.ok(took >= 250 && took < 3_000, `failed over in ${took} ms`);
+});
+
+test("/.edge/health answers a local caller by address with gateway-by-app state", async (t) => {
+  const pool = new GatewayPool({ seeds: ["http://g1:7777"] });
+  pool.watch(APP_A, "blue.eggs", "app");
+  pool.failed("http://g1:7777", APP_A, "503");
+  const handler = createEdgeHandler({ sites: { site: async () => null }, gateways: pool });
+  const srv = await listen((req, res) => { void handler(req, res); });
+  t.after(() => srv.server.close());
+  const port = Number(new URL(srv.url).port);
+  const get = (headers: Record<string, string>) => new Promise<{ status: number; text: string }>((resolve, reject) => {
+    const req = httpRequest({ host: "127.0.0.1", port, path: "/.edge/health", headers }, (res) => {
+      let text = ""; res.on("data", (d) => { text += d; }); res.on("end", () => resolve({ status: res.statusCode ?? 0, text }));
+    });
+    req.on("error", reject); req.end();
+  });
+  const ok = await get({ host: `127.0.0.1:${port}` });
+  assert.equal(ok.status, 200);
+  const json = JSON.parse(ok.text);
+  assert.equal(json.apps[0].host, "blue.eggs");
+  const g = json.apps[0].gateways[0];
+  assert.deepEqual([g.url, g.up, g.healthy, g.lastError], ["http://g1:7777", false, false, "503"]);
+  assert.equal((await get({ host: `127.0.0.1:${port}`, "x-forwarded-for": "1.2.3.4" })).status, 400, "not through a front proxy");
+  assert.equal((await get({ host: "blue.eggs" })).status, 421, "not on a Moshpit name");
 });
 
 /* --------------------------------------------------------------- sites */

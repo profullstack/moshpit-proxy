@@ -13,9 +13,12 @@
 //      leaf the Moshpit CA signs for the name (asked for on first use with the
 //      edge's API key, which the registry honours only while the holder has the
 //      name pointed at c0mpute);
-//   2. maps https://blue.eggs/path to /s/<site>/path on a healthy c0mpute
-//      gateway, fastest first, failing over to the next on a refused
-//      connection, a timeout or a 5xx.
+//   2. maps https://blue.eggs/path to /s/<site>/path (/a/<app>/path for an
+//      app) on a c0mpute gateway that is up for that site or app, fastest
+//      first, failing over to the next on a refused connection, a timeout or
+//      a 5xx. Every 30 s it HEADs every recently served app through each of
+//      our gateways, so one that cannot reach an app's primary leaves the
+//      rotation for that app, and rejoins on its own when it can again.
 //
 // Nothing on the c0mpute side is special about this: any gateway serves any
 // site, so there is no c0mpute server on the path to lose. Gateways are
@@ -113,6 +116,12 @@ export function gatewaysFromNodes(payload: unknown): string[] {
 
 type GatewayState = { url: string; healthy: boolean; rttMs: number; failures: number; downUntil: number };
 
+/** One gateway's health for one app or site: can it reach that id's primary right now? */
+type PairState = { healthy: boolean; rttMs: number; failures: number; downUntil: number; lastOkAt: number; lastError: string };
+
+/** An id (app or site) the edge has served recently, and so keeps probing. */
+type Watched = { id: string; host: string; kind: "app" | "site"; lastSeen: number };
+
 export interface GatewayPoolOptions {
   /** Gateways to start from. Trusted (served from without verification) unless `trustSeeds` is false. */
   seeds?: string[];
@@ -125,25 +134,56 @@ export interface GatewayPoolOptions {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   now?: () => number;
+  /** Per-id probes: how long one may take before it counts as down. Default 4 s. */
+  probeTimeoutMs?: number;
+  /** Per-id probes in flight at once. Default 8. */
+  probeConcurrency?: number;
+  /** Ids not served for this long stop being probed. Default 24 h. */
+  watchTtlMs?: number;
+  /** The most ids probed. Default 500 (least recently served out first). */
+  watchMax?: number;
+  log?: (line: string) => void;
 }
 
 /**
  * The gateways worth sending a request to, best first.
  *
- * Health is checked (`/healthz`) on refresh and learned from real traffic in
- * between: a gateway that fails a request sits out for a while, longer each
- * time, and comes back on the next good answer. Among equally fast gateways
- * the order rotates, so one does not take all the load.
+ * Health is kept at two levels. Per gateway: `/healthz` answers (the process
+ * is alive). Per gateway and app (or site): that gateway can reach that id's
+ * primary, learned from a HEAD of `/a/<id>/` (`/s/<id>/` for a site) every
+ * probe round for every id served in the last day, and from real traffic in
+ * between. A gateway that answers /healthz but cannot reach one app is taken
+ * out of rotation for that app only.
+ *
+ * Once probing runs (`start()`), our own gateways rotate only while up: a
+ * benched gateway (or gateway and app) is out until a probe, or a request it
+ * gets as the last resort, succeeds, and then it rejoins on its own. Among
+ * the gateways that are up, the fastest take turns (a 50 ms RTT band). When
+ * none is up for an id, the benched ones are still returned, soonest-due
+ * first, so a request has somewhere to go.
  */
 export class GatewayPool {
   private states = new Map<string, GatewayState>();
+  private pairs = new Map<string, Map<string, PairState>>();
+  private watched = new Map<string, Watched>();
+  private allDown = new Set<string>();
+  private rechecks = new Set<string>();
   private seeds: string[];
   private trusted: Set<string>;
   private nodesUrl: string | null;
   private fetchImpl: typeof fetch;
   private timeoutMs: number;
+  private probeTimeoutMs: number;
+  private probeConcurrency: number;
+  private watchTtlMs: number;
+  private watchMax: number;
   private now: () => number;
+  private log: (line: string) => void;
   private turn = 0;
+  private probing = false;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  /** When the last full probe round finished, for the health page. */
+  lastRoundAt = 0;
 
   constructor(opts: GatewayPoolOptions = {}) {
     const norm = (list: string[] | undefined) => (list ?? []).map(normalizeGateway).filter((u): u is string => Boolean(u));
@@ -153,7 +193,12 @@ export class GatewayPool {
     this.nodesUrl = opts.nodesUrl ?? null;
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.timeoutMs = opts.timeoutMs ?? 3000;
+    this.probeTimeoutMs = opts.probeTimeoutMs ?? 4000;
+    this.probeConcurrency = Math.max(1, opts.probeConcurrency ?? 8);
+    this.watchTtlMs = opts.watchTtlMs ?? 24 * 3600 * 1000;
+    this.watchMax = Math.max(1, opts.watchMax ?? 500);
     this.now = opts.now ?? Date.now;
+    this.log = opts.log ?? (() => {});
     for (const url of this.seeds) this.ensure(url);
   }
 
@@ -166,6 +211,17 @@ export class GatewayPool {
     return s;
   }
 
+  private pair(url: string, id: string): PairState {
+    let byGw = this.pairs.get(id);
+    if (!byGw) { byGw = new Map(); this.pairs.set(id, byGw); }
+    let p = byGw.get(url);
+    if (!p) {
+      p = { healthy: true, rttMs: Number.MAX_SAFE_INTEGER, failures: 0, downUntil: 0, lastOkAt: 0, lastError: "" };
+      byGw.set(url, p);
+    }
+    return p;
+  }
+
   get size(): number { return this.states.size; }
 
   /**
@@ -174,6 +230,26 @@ export class GatewayPool {
    * bytes only after checking them against the site owner's signature.
    */
   isTrusted(url: string): boolean { return this.trusted.has(url); }
+
+  /** Benched means out until a success, not until a back-off runs out: our own gateways once probes run. */
+  private strict(url: string): boolean { return this.probing && this.trusted.has(url); }
+
+  private gatewayUp(s: GatewayState, now: number): boolean {
+    return s.healthy || (!this.strict(s.url) && s.downUntil <= now);
+  }
+
+  private pairUp(url: string, id: string, now: number): boolean {
+    const p = this.pairs.get(id)?.get(url);
+    return !p || p.healthy || (!this.strict(url) && p.downUntil <= now);
+  }
+
+  /** Whether `url` is in rotation (for `id`, when given). */
+  isUp(url: string, id?: string): boolean {
+    const s = this.states.get(url);
+    if (!s) return false;
+    const now = this.now();
+    return this.gatewayUp(s, now) && (!id || this.pairUp(url, id, now));
+  }
 
   /** Rediscover and re-check every gateway. Never throws; a failed discovery keeps the old list. */
   async refresh(): Promise<void> {
@@ -194,39 +270,105 @@ export class GatewayPool {
       if (!res.ok) throw new Error(String(res.status));
       s.rttMs = Math.max(0, this.now() - started);
       this.succeeded(s.url);
-    } catch {
-      this.failed(s.url);
+    } catch (e) {
+      this.failed(s.url, undefined, `healthz: ${(e as Error).message}`);
     }
   }
 
-  succeeded(url: string): void {
+  /** A good answer from `url` (for `id`, when given: that pair only). */
+  succeeded(url: string, id?: string): void {
+    if (id !== undefined) {
+      if (!this.states.has(url)) return;
+      const p = this.pair(url, id);
+      const was = p.healthy;
+      p.healthy = true;
+      p.failures = 0;
+      p.downUntil = 0;
+      p.lastOkAt = this.now();
+      p.lastError = "";
+      if (!was) this.log(`[edge] ${this.label(id)} via ${url}: up again, back in rotation`);
+      this.noteAllDown(id);
+      return;
+    }
     const s = this.states.get(url);
     if (!s) return;
+    if (!s.healthy && this.trusted.has(url)) this.log(`[edge] gateway ${url}: up again, back in rotation`);
     s.healthy = true;
     s.failures = 0;
     s.downUntil = 0;
   }
 
-  failed(url: string): void {
+  /**
+   * A failure from `url`. With `id`, only that gateway and app sit out (the
+   * gateway still serves every other app); without, the whole gateway does.
+   * Longer each time: 5 s, 5 s, 10 s, 15 s, 25 s ... capped at 5 minutes.
+   */
+  failed(url: string, id?: string, why = ""): void {
+    if (id !== undefined) {
+      if (!this.states.has(url)) return;
+      const p = this.pair(url, id);
+      const was = p.healthy;
+      p.failures += 1;
+      p.healthy = false;
+      p.downUntil = this.now() + fibonacciDelay(p.failures, 5_000, 300_000);
+      p.lastError = why;
+      if (was) this.log(`[edge] ${this.label(id)} via ${url}: DOWN${why ? ` (${why})` : ""}, out of rotation for this app`);
+      this.noteAllDown(id);
+      this.recheckSoon(url, id, p.downUntil - this.now());
+      return;
+    }
     const s = this.states.get(url);
     if (!s) return;
+    if (s.healthy && this.trusted.has(url)) this.log(`[edge] gateway ${url}: DOWN${why ? ` (${why})` : ""}, out of rotation`);
     s.failures += 1;
     s.healthy = false;
-    // 5 s, 5 s, 10 s, 15 s, 25 s, 40 s ... capped at 5 minutes.
     s.downUntil = this.now() + fibonacciDelay(s.failures, 5_000, 300_000);
   }
 
+  private label(id: string): string {
+    const w = this.watched.get(id);
+    return w ? `${w.host} (${id})` : id;
+  }
+
+  /** Log once when every trusted gateway is down for an id, and once when one is back. */
+  private noteAllDown(id: string): void {
+    const ours = [...this.trusted].filter((u) => this.states.has(u));
+    if (!ours.length) return;
+    const now = this.now();
+    const none = ours.every((u) => !this.isUpAt(u, id, now));
+    if (none && !this.allDown.has(id)) {
+      this.allDown.add(id);
+      this.log(`[edge] !!! ${this.label(id)}: EVERY gateway is down for it; serving last-resort gateways and stale copies until one recovers`);
+    } else if (!none && this.allDown.delete(id)) {
+      this.log(`[edge] ${this.label(id)}: a gateway is up for it again`);
+    }
+  }
+
+  private isUpAt(url: string, id: string, now: number): boolean {
+    const s = this.states.get(url);
+    return Boolean(s && this.gatewayUp(s, now) && this.pairUp(url, id, now));
+  }
+
   /**
-   * Up to `n` gateways to try, in order. Healthy ones first (fastest, rotating
-   * within the same 50 ms band), then any that are sitting out, so a request
-   * still has somewhere to go when every gateway has had a bad minute.
+   * Up to `n` gateways to try, in order. Those up (for `id`, when given)
+   * first, fastest first and rotating within the same 50 ms band; then any
+   * that are benched, soonest-due first, so a request still has somewhere to
+   * go when every gateway has had a bad minute.
    */
-  pick(n = 3): string[] {
+  pick(n = 3, id?: string): string[] {
     const now = this.now();
     const all = [...this.states.values()];
-    const up = all.filter((s) => s.healthy || s.downUntil <= now);
-    const down = all.filter((s) => !up.includes(s)).sort((a, b) => a.downUntil - b.downUntil);
-    const band = (s: GatewayState) => Math.floor(Math.min(s.rttMs, 3_600_000) / 50);
+    const rtt = (s: GatewayState) => {
+      const p = id === undefined ? undefined : this.pairs.get(id)?.get(s.url);
+      return p && p.rttMs !== Number.MAX_SAFE_INTEGER ? p.rttMs : s.rttMs;
+    };
+    const due = (s: GatewayState) => {
+      const p = id === undefined ? undefined : this.pairs.get(id)?.get(s.url);
+      return Math.max(s.healthy ? 0 : s.downUntil, p && !p.healthy ? p.downUntil : 0);
+    };
+    const up = all.filter((s) => this.gatewayUp(s, now) && (id === undefined || this.pairUp(s.url, id, now)));
+    const down = all.filter((s) => !up.includes(s)).sort((a, b) => due(a) - due(b));
+    const band = (s: GatewayState) => Math.floor(Math.min(rtt(s), 3_600_000) / 50);
     up.sort((a, b) => band(a) - band(b) || a.failures - b.failures);
     if (up.length > 1) {
       const lead = up.filter((s) => band(s) === band(up[0]));
@@ -234,6 +376,140 @@ export class GatewayPool {
       up.splice(0, lead.length, ...lead.slice(k), ...lead.slice(0, k));
     }
     return [...up, ...down].slice(0, n).map((s) => s.url);
+  }
+
+  /* ---------------------------------------------------------- per-id probes */
+
+  /**
+   * Note that `host` (id `id`, an app or a static site) was just served, so it
+   * is probed through every gateway from now on (for a day after its last
+   * visit). A new id is probed at once once probing runs.
+   */
+  watch(id: string, host: string, kind: "app" | "site"): void {
+    const known = this.watched.get(id);
+    if (known) this.watched.delete(id);
+    this.watched.set(id, { id, host, kind, lastSeen: this.now() });
+    this.prune();
+    if ((!known || known.kind !== kind) && this.probing) void this.probeId(id);
+  }
+
+  /** The ids being probed, least recently served first. */
+  watching(): string[] { return [...this.watched.keys()]; }
+
+  private prune(): void {
+    const cutoff = this.now() - this.watchTtlMs;
+    for (const [id, w] of this.watched) {
+      if (w.lastSeen < cutoff || this.watched.size > this.watchMax) {
+        this.watched.delete(id);
+        this.pairs.delete(id);
+        this.allDown.delete(id);
+      }
+    }
+  }
+
+  /** One HEAD through one gateway for one id. Updates that pair; never throws. */
+  async probePair(url: string, id: string): Promise<boolean> {
+    const w = this.watched.get(id);
+    if (!w || !this.states.has(url)) return false;
+    const started = this.now();
+    try {
+      const res = await this.fetchImpl(`${url}/${w.kind === "app" ? "a" : "s"}/${id}/`, {
+        method: "HEAD", redirect: "manual", signal: AbortSignal.timeout(this.probeTimeoutMs),
+        headers: { "user-agent": "moshpit-c0mpute-edge probe", "x-forwarded-host": w.host },
+      });
+      await res.body?.cancel();
+      // A gateway that cannot reach the app answers 502-504; any other answer
+      // is the app's own (a site's 5xx is the gateway's, sites have no code).
+      if (w.kind === "app" ? res.status >= 502 && res.status <= 504 : res.status >= 500) throw new Error(`HEAD ${res.status}`);
+      const p = this.pair(url, id);
+      const ms = Math.max(0, this.now() - started);
+      p.rttMs = p.rttMs === Number.MAX_SAFE_INTEGER ? ms : Math.round(p.rttMs * 0.5 + ms * 0.5);
+      this.succeeded(url, id);
+      return true;
+    } catch (e) {
+      const msg = (e as Error).name === "TimeoutError" ? `no answer in ${this.probeTimeoutMs} ms` : (e as Error).message;
+      this.failed(url, id, `probe: ${msg}`);
+      return false;
+    }
+  }
+
+  /** Probe one id through every one of our gateways. */
+  probeId(id: string): Promise<boolean[]> {
+    return Promise.all([...this.trusted].filter((u) => this.states.has(u)).map((u) => this.probePair(u, id)));
+  }
+
+  /** Probe every watched id through every one of our gateways, a few at a time. */
+  async probeAll(): Promise<void> {
+    this.prune();
+    const jobs: Array<[string, string]> = [];
+    for (const id of this.watched.keys()) for (const url of this.trusted) if (this.states.has(url)) jobs.push([url, id]);
+    let next = 0;
+    const worker = async () => { while (next < jobs.length) { const [u, id] = jobs[next++]; await this.probePair(u, id); } };
+    await Promise.all(Array.from({ length: Math.min(this.probeConcurrency, jobs.length) }, worker));
+    this.lastRoundAt = this.now();
+  }
+
+  /** After a request benches a pair, look again when its back-off runs out rather than wait for the round. */
+  private recheckSoon(url: string, id: string, ms: number): void {
+    if (!this.probing || !this.trusted.has(url) || !this.watched.has(id)) return;
+    const key = `${url} ${id}`;
+    if (this.rechecks.has(key)) return;
+    this.rechecks.add(key);
+    const t = setTimeout(() => { this.rechecks.delete(key); if (this.probing) void this.probePair(url, id); }, Math.max(1000, ms));
+    t.unref?.();
+  }
+
+  /**
+   * Check every gateway (/healthz, discovery) and every watched id through
+   * each of ours now, then again every `intervalMs` (±10 %, so edges sharing
+   * gateways do not probe in step). From here on our own gateways rotate only
+   * while up.
+   */
+  async start(intervalMs: number): Promise<void> {
+    this.probing = true;
+    const round = async () => {
+      try { await this.refresh(); await this.probeAll(); } catch { /* never stop probing */ }
+    };
+    const schedule = () => {
+      if (!this.probing) return;
+      this.timer = setTimeout(() => { void round().finally(schedule); }, Math.round(intervalMs * (0.9 + Math.random() * 0.2)));
+      this.timer.unref?.();
+    };
+    await round();
+    schedule();
+  }
+
+  stop(): void {
+    this.probing = false;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+  }
+
+  /** Gateway and gateway-by-app state, for ops (/.edge/health on the local port). */
+  snapshot() {
+    const now = this.now();
+    const iso = (t: number) => (t ? new Date(t).toISOString() : null);
+    return {
+      now: iso(now),
+      probing: this.probing,
+      lastRoundAt: iso(this.lastRoundAt),
+      gateways: [...this.states.values()].map((s) => ({
+        url: s.url, trusted: this.trusted.has(s.url), up: this.gatewayUp(s, now), healthy: s.healthy,
+        rttMs: s.rttMs === Number.MAX_SAFE_INTEGER ? null : s.rttMs, failures: s.failures, downUntil: iso(s.healthy ? 0 : s.downUntil),
+      })),
+      apps: [...this.watched.values()].reverse().map((w) => ({
+        id: w.id, host: w.host, kind: w.kind, lastSeen: iso(w.lastSeen),
+        everyGatewayDown: this.allDown.has(w.id),
+        gateways: [...this.trusted].filter((u) => this.states.has(u)).map((u) => {
+          const p = this.pairs.get(w.id)?.get(u);
+          return {
+            url: u, up: this.isUpAt(u, w.id, now), healthy: p ? p.healthy : null,
+            rttMs: p && p.rttMs !== Number.MAX_SAFE_INTEGER ? p.rttMs : null, failures: p?.failures ?? 0,
+            lastOkAt: iso(p?.lastOkAt ?? 0), lastError: p?.lastError || null,
+          };
+        }),
+      })),
+    };
   }
 }
 
@@ -423,7 +699,7 @@ export interface EdgeHandlerOptions {
    * `isTrusted` says which gateways are ours; a pool without it is taken to be
    * all ours (the edge before any node could be a gateway).
    */
-  gateways: Pick<GatewayPool, "pick" | "succeeded" | "failed"> & Partial<Pick<GatewayPool, "isTrusted">>;
+  gateways: Pick<GatewayPool, "pick" | "succeeded" | "failed"> & Partial<Pick<GatewayPool, "isTrusted" | "watch" | "snapshot">>;
   /** Verify trusted gateways too (C0MPUTE_VERIFY_ALL). */
   verifyAll?: boolean;
   /** Highest verified seq per site (rollback guard). In memory by default. */
@@ -433,6 +709,12 @@ export interface EdgeHandlerOptions {
   now?: () => number;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  /**
+   * How long a gateway may take to start answering before the edge moves on
+   * to the next one (the last one tried gets the full timeout). Default 4.5 s:
+   * a dead or unreachable gateway never costs a visitor more than that.
+   */
+  headersTimeoutMs?: number;
   attempts?: number;
   /** Extra rounds over the gateways after the first fails, Fibonacci spaced. Default 6 (~10 s, a gateway restart). */
   retries?: number;
@@ -566,6 +848,7 @@ export function upstreamUrl(gateway: string, site: string, path: string): string
 export function createEdgeHandler(opts: EdgeHandlerOptions) {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? 10_000;
+  const headersTimeoutMs = opts.headersTimeoutMs ?? 4_500;
   const attempts = opts.attempts ?? 3;
   const retries = opts.retries ?? 6;
   const delays = fibonacciDelays(retries, opts.retryBaseMs ?? 500, 10_000);
@@ -580,6 +863,17 @@ export function createEdgeHandler(opts: EdgeHandlerOptions) {
   // caught lying), and until when they sit those out.
   const unverifiable = new Map<string, number>();
   const trusted = (gw: string) => !verifyAll && (opts.gateways.isTrusted ? opts.gateways.isTrusted(gw) : true);
+  // A fetch that gives up when the answer has not started within `headersMs`
+  // (and on the whole exchange, body included, after `totalMs`).
+  const fetchQuick = async (url: string, init: RequestInit, headersMs: number, totalMs: number): Promise<Response> => {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(new Error(`no answer in ${headersMs} ms`)), Math.min(headersMs, totalMs));
+    try {
+      return await fetchImpl(url, { ...init, signal: AbortSignal.any([ctl.signal, AbortSignal.timeout(totalMs)]) });
+    } finally {
+      clearTimeout(t);
+    }
+  };
   const sittingOut = (gw: string) => (unverifiable.get(gw) ?? 0) > now();
   const sitOut = (gw: string, ms: number, why: string) => {
     if (!sittingOut(gw)) log(`[edge] ${gw}: no verified reads for ${Math.round(ms / 1000)} s: ${why}`);
@@ -591,9 +885,9 @@ export function createEdgeHandler(opts: EdgeHandlerOptions) {
   const isApp = async (id: string): Promise<boolean> => {
     const known = appKinds.get(id);
     if (known && known.until > now()) return known.app;
-    for (const gw of opts.gateways.pick(64).filter(trusted).slice(0, attempts)) {
+    for (const gw of opts.gateways.pick(64, id).filter(trusted).slice(0, attempts)) {
       try {
-        const r = await fetchImpl(`${gw}/apps/v1/apps/${id}`, { signal: AbortSignal.timeout(timeoutMs), headers: { accept: "application/json" } });
+        const r = await fetchQuick(`${gw}/apps/v1/apps/${id}`, { headers: { accept: "application/json" } }, headersTimeoutMs, timeoutMs);
         // Only the gateway's own answer about this very id counts: {"app": {"app_id": id, ...}}.
         const answer = r.status === 200 ? await r.json().catch(() => null) as { app?: { app_id?: unknown } } | null : (await r.body?.cancel(), null);
         if (r.status === 200 || r.status === 404) {
@@ -615,6 +909,16 @@ export function createEdgeHandler(opts: EdgeHandlerOptions) {
     };
 
     const host = normalizeHost(req.headers.host);
+    // Ops: gateway and gateway-by-app health, only to a local caller asking by
+    // address (the front proxies only ever pass Moshpit names through).
+    if (!host && (req.url === "/.edge/health" || req.url === "/.edge/health/") && opts.gateways.snapshot && !req.headers["x-forwarded-for"]) {
+      const remote = req.socket.remoteAddress ?? "";
+      if (remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1") {
+        res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+        res.end(req.method === "HEAD" ? undefined : `${JSON.stringify(opts.gateways.snapshot(), null, 2)}\n`);
+        return;
+      }
+    }
     if (!host) return send(400, "this edge serves Moshpit names pointed at c0mpute sites");
 
     // Over TLS, the name asked for in the handshake and the Host must agree:
@@ -632,7 +936,11 @@ export function createEdgeHandler(opts: EdgeHandlerOptions) {
 
     // The id may be a c0mpute app (a backend, /a/<id>/) rather than a static
     // site: the name then serves the app, every method, from our own gateways.
-    if (await isApp(site)) return serveApp(site);
+    if (await isApp(site)) {
+      opts.gateways.watch?.(site, host, "app");
+      return serveApp(site);
+    }
+    opts.gateways.watch?.(site, host, "site");
 
     if (req.method !== "GET" && req.method !== "HEAD") {
       res.setHeader("allow", "GET, HEAD");
@@ -646,7 +954,7 @@ export function createEdgeHandler(opts: EdgeHandlerOptions) {
     const tryRound = async (): Promise<boolean> => {
       // Gateways that cannot serve a verified read just now are passed over,
       // not counted against `attempts`.
-      const order = opts.gateways.pick(64).filter((gw) => trusted(gw) || !sittingOut(gw)).slice(0, attempts);
+      const order = opts.gateways.pick(64, site).filter((gw) => trusted(gw) || !sittingOut(gw)).slice(0, attempts);
       for (const gw of order) {
         if (!trusted(gw)) {
           if (await serveVerified(gw, order)) return true;
@@ -654,27 +962,26 @@ export function createEdgeHandler(opts: EdgeHandlerOptions) {
         }
         let upstream: Response;
         try {
-          upstream = await fetchImpl(upstreamUrl(gw, site, path), {
+          upstream = await fetchQuick(upstreamUrl(gw, site, path), {
             method: req.method,
             headers: {
               ...(conditional ? { "if-none-match": String(req.headers["if-none-match"]) } : {}),
               ...(req.headers["accept-encoding"] ? { "accept-encoding": String(req.headers["accept-encoding"]) } : {}),
             },
             redirect: "manual",
-            signal: AbortSignal.timeout(timeoutMs),
-          });
+          }, gw === order[order.length - 1] ? timeoutMs : headersTimeoutMs, timeoutMs);
         } catch (e) {
-          opts.gateways.failed(gw);
+          opts.gateways.failed(gw, site, (e as Error).message);
           log(`[edge] ${host} via ${gw}: ${(e as Error).message}`);
           continue;
         }
         if (upstream.status >= 500) {
           await upstream.body?.cancel();
-          opts.gateways.failed(gw);
+          opts.gateways.failed(gw, site, String(upstream.status));
           log(`[edge] ${host} via ${gw}: ${upstream.status}`);
           continue;
         }
-        opts.gateways.succeeded(gw);
+        opts.gateways.succeeded(gw, site);
         const headers: Record<string, string> = { "x-c0mpute-gateway": new URL(gw).host };
         for (const h of PASS_HEADERS) {
           const v = upstream.headers.get(h);
@@ -735,24 +1042,31 @@ export function createEdgeHandler(opts: EdgeHandlerOptions) {
       }
       headers["x-forwarded-host"] = host!;
       headers["x-forwarded-proto"] = (req.socket as TLSSocket).encrypted ? "https" : "http";
-      const order = opts.gateways.pick(64).filter(trusted).slice(0, attempts);
+      const order = opts.gateways.pick(64, app).filter(trusted).slice(0, attempts);
+      // A read can be asked of the next gateway when this one is slow to start
+      // answering; anything else gets the full time (it may have been acted on).
+      const idempotent = method === "GET" || method === "HEAD" || method === "OPTIONS";
+      const appTimeout = Math.max(timeoutMs, 30_000);
       for (const gw of order) {
+        const last = gw === order[order.length - 1];
         let upstream: Response;
         try {
-          upstream = await fetchImpl(`${gw}/a/${app}${path}`, {
-            method, headers, ...(body ? { body: new Uint8Array(body) } : {}), redirect: "manual", signal: AbortSignal.timeout(Math.max(timeoutMs, 30_000)),
-          });
+          upstream = await fetchQuick(`${gw}/a/${app}${path}`, {
+            method, headers, ...(body ? { body: new Uint8Array(body) } : {}), redirect: "manual",
+          }, idempotent && !last ? headersTimeoutMs : appTimeout, appTimeout);
         } catch (e) {
-          opts.gateways.failed(gw);
+          opts.gateways.failed(gw, app, (e as Error).message);
           log(`[edge] ${host} (app) via ${gw}: ${(e as Error).message}`);
           continue;
         }
-        if (upstream.status >= 502 && upstream.status <= 504 && gw !== order[order.length - 1]) {
+        const unreachable = upstream.status >= 502 && upstream.status <= 504;
+        if (unreachable) opts.gateways.failed(gw, app, String(upstream.status));
+        if (unreachable && !last) {
           await upstream.body?.cancel();
           log(`[edge] ${host} (app) via ${gw}: ${upstream.status}`);
           continue;
         }
-        opts.gateways.succeeded(gw);
+        if (!unreachable) opts.gateways.succeeded(gw, app);
         const out: Record<string, string | string[]> = { "x-c0mpute-gateway": new URL(gw).host, "x-c0mpute-app": app };
         upstream.headers.forEach((value, name) => {
           if (!HOP_HEADERS.has(name) && name !== "set-cookie") out[name] = value;
@@ -790,12 +1104,12 @@ export function createEdgeHandler(opts: EdgeHandlerOptions) {
       const reqPath = path.split(/[?#]/)[0] || "/";
       let answer: unknown;
       try {
-        const r = await fetchImpl(`${gw}/hosting/v1/sites/${site}/resolve?path=${encodeURIComponent(reqPath)}`, {
-          redirect: "manual", signal: AbortSignal.timeout(timeoutMs),
-        });
+        const r = await fetchQuick(`${gw}/hosting/v1/sites/${site}/resolve?path=${encodeURIComponent(reqPath)}`, {
+          redirect: "manual",
+        }, headersTimeoutMs, timeoutMs);
         if (r.status >= 500) {
           await r.body?.cancel();
-          opts.gateways.failed(gw);
+          opts.gateways.failed(gw, site!, String(r.status));
           log(`[edge] ${host} via ${gw} (verified): ${r.status}`);
           return false;
         }
@@ -809,7 +1123,7 @@ export function createEdgeHandler(opts: EdgeHandlerOptions) {
         answer = await r.json();
       } catch (e) {
         if (e instanceof SyntaxError) { sitOut(gw, 300_000, "resolve answer is not JSON"); return false; }
-        opts.gateways.failed(gw);
+        opts.gateways.failed(gw, site!, (e as Error).message);
         log(`[edge] ${host} via ${gw} (verified): ${(e as Error).message}`);
         return false;
       }
@@ -822,7 +1136,7 @@ export function createEdgeHandler(opts: EdgeHandlerOptions) {
         sitOut(gw, 600_000, `failed verification (${msg})`);
         return false;
       }
-      opts.gateways.succeeded(gw);
+      opts.gateways.succeeded(gw, site!);
       seqs.note(site!, resolved.record.seq);
 
       const base: Record<string, string> = {
@@ -858,7 +1172,7 @@ export function createEdgeHandler(opts: EdgeHandlerOptions) {
 
       // Chunks from anywhere: the hash makes the source irrelevant. The
       // gateway that resolved first, then the others still in the running.
-      const sources = [gw, ...others, ...opts.gateways.pick(64)]
+      const sources = [gw, ...others, ...opts.gateways.pick(64, site!)]
         .filter((o, i, all) => all.indexOf(o) === i && !sittingOut(o));
       const chunk = async (i: number): Promise<Buffer | null> => {
         const hash = entry.chunks[i];

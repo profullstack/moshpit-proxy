@@ -38,7 +38,12 @@ export function edgeConfig(env: Record<string, string | undefined> = process.env
     // https connection, and where the names that are not c0mpute sites go.
     proxyProtocol: /^(1|true|yes|on)$/i.test(env.EDGE_PROXY_PROTOCOL || ""),
     fallback: hostPort(env.EDGE_FALLBACK),
-    refreshMs: int(env.C0MPUTE_REFRESH_SECONDS, 60) * 1000,
+    // Every round: /healthz on every gateway, and a HEAD of every app or site
+    // served in the last day through each of ours (per gateway and app health).
+    refreshMs: Math.max(5, int(env.C0MPUTE_REFRESH_SECONDS, 30)) * 1000,
+    probeTimeoutMs: int(env.C0MPUTE_PROBE_TIMEOUT_MS, 4000),
+    // How long a gateway may take to start answering before the next is tried.
+    headersTimeoutMs: int(env.C0MPUTE_HEADERS_TIMEOUT_MS, 4500),
     // Last good copy of every page, served stale when every gateway is down.
     // On disk so it survives a restart of the edge; "off" keeps it in memory only.
     staleDir: env.EDGE_STALE_DIR === "off" ? null : env.EDGE_STALE_DIR || `${env.EDGE_CERT_DIR || "/var/lib/moshpit/c0mpute-edge"}/stale`,
@@ -54,11 +59,10 @@ async function main() {
   const log = (line: string) => console.log(line);
   if (!cfg.apiKey) log("[edge] warning: MOSHPIT_API_KEY is not set; only certificates already on disk can be served");
 
-  const gateways = new GatewayPool({ seeds: cfg.seeds, trusted: cfg.trusted, nodesUrl: cfg.nodesUrl });
-  await gateways.refresh();
+  const gateways = new GatewayPool({ seeds: cfg.seeds, trusted: cfg.trusted, nodesUrl: cfg.nodesUrl, probeTimeoutMs: cfg.probeTimeoutMs, log });
+  // Checks now, then every round; from here on only gateways that are up rotate.
+  await gateways.start(cfg.refreshMs);
   if (!gateways.size) log("[edge] warning: no c0mpute gateways known yet (set C0MPUTE_GATEWAYS)");
-  const timer = setInterval(() => { void gateways.refresh(); }, cfg.refreshMs);
-  timer.unref();
 
   const lastGood = new LastGood({ dir: cfg.staleDir });
   await lastGood.load();
@@ -69,8 +73,8 @@ async function main() {
   const sites = new SiteLookup({ registryBase: cfg.registryBase });
   const certs = new CertStore({ dir: cfg.certDir, registryBase: cfg.registryBase, apiKey: cfg.apiKey, log });
   await startEdge({ sites, gateways, certs, host: cfg.host, httpsPort: cfg.httpsPort, httpPort: cfg.httpPort,
-    proxyProtocol: cfg.proxyProtocol, fallback: cfg.fallback, lastGood, chunks, seqs, verifyAll: cfg.verifyAll, log });
-  log(`[edge] serving c0mpute sites on https :${cfg.httpsPort}${cfg.httpPort ? ` and http :${cfg.httpPort}` : ""}; ${gateways.size} gateway(s) known${cfg.fallback ? `; other names to ${cfg.fallback.host}:${cfg.fallback.port}` : ""}`);
+    proxyProtocol: cfg.proxyProtocol, fallback: cfg.fallback, lastGood, chunks, seqs, verifyAll: cfg.verifyAll, headersTimeoutMs: cfg.headersTimeoutMs, log });
+  log(`[edge] serving c0mpute sites on https :${cfg.httpsPort}${cfg.httpPort ? ` and http :${cfg.httpPort}` : ""}; ${gateways.size} gateway(s) known (${gateways.pick(64).filter((g) => gateways.isUp(g)).length} up), probed every ${cfg.refreshMs / 1000} s${cfg.fallback ? `; other names to ${cfg.fallback.host}:${cfg.fallback.port}` : ""}`);
 }
 
 const invoked = (() => { try { return realpathSync(process.argv[1] ?? "") === fileURLToPath(import.meta.url); } catch { return false; } })();
