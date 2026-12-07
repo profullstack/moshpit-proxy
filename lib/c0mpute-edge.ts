@@ -39,9 +39,10 @@
 
 import { execFile } from "node:child_process";
 import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
-import { createServer as createHttpServer } from "node:http";
+import { createServer as createHttpServer, request as httpRequest, STATUS_CODES } from "node:http";
 import type { IncomingMessage, Server as HttpServer, ServerResponse } from "node:http";
-import { createServer as createHttpsServer } from "node:https";
+import { createServer as createHttpsServer, request as httpsRequest } from "node:https";
+import type { Duplex } from "node:stream";
 import type { Server as HttpsServer } from "node:https";
 import { createHash, X509Certificate } from "node:crypto";
 import { createSecureContext } from "node:tls";
@@ -969,7 +970,105 @@ export function createEdgeHandler(opts: EdgeHandlerOptions) {
     return waited ?? appKinds.get(id)?.app ?? false;
   };
 
-  return async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  /**
+   * A WebSocket (any HTTP Upgrade) to a name pointed at a c0mpute app: the
+   * upgrade goes to one of our own gateways at /a/<app>/<path>, and once the
+   * gateway answers 101 the two connections are piped together byte for
+   * byte (the gateway carries it to the app over a libp2p stream, c0mpute
+   * issue #753). A gateway that cannot be reached, or answers 502-504 before
+   * switching, is passed over. Static sites take no upgrades.
+   */
+  async function upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {
+    socket.on("error", () => {});
+    const refuse = (status: number, text: string) => {
+      const body = `${text}\n`;
+      socket.end(`HTTP/1.1 ${status} ${STATUS_CODES[status] ?? ""}\r\ncontent-type: text/plain; charset=utf-8\r\ncache-control: no-store\r\nconnection: close\r\ncontent-length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+    };
+    const host = normalizeHost(req.headers.host);
+    if (!host) return refuse(400, "this edge serves Moshpit names pointed at c0mpute sites");
+    const sni = (req.socket as TLSSocket).servername;
+    if (typeof sni === "string" && sni && normalizeHost(sni) !== host) return refuse(421, "misdirected request");
+    const app = await opts.sites.site(host);
+    if (!app) return refuse(421, `${host} does not point at a c0mpute site`);
+    // Wait for the real answer here: an upgrade to a site is refused anyway,
+    // so there is no static page to hurry out.
+    const known = appKinds.get(app);
+    const isAnApp = known && known.until > now() ? known.app : ((await askGateways(app)) ?? known?.app ?? false);
+    if (!isAnApp) return refuse(400, `${host} is a static site; it takes no WebSockets`);
+    opts.gateways.watch?.(app, host, "app");
+    const path = (req.url || "/").startsWith("/") ? (req.url || "/") : "/";
+    const headers: Record<string, string> = {};
+    for (const [name, value] of Object.entries(req.headers)) {
+      if (value === undefined || HOP_HEADERS.has(name) || name === "host") continue;
+      headers[name] = Array.isArray(value) ? value.join(", ") : value;
+    }
+    headers.connection = "upgrade";
+    headers.upgrade = String(req.headers.upgrade ?? "websocket");
+    headers["x-forwarded-host"] = host;
+    headers["x-forwarded-proto"] = (req.socket as TLSSocket).encrypted ? "https" : "http";
+    const order = opts.gateways.pick(64, app).filter(trusted).slice(0, attempts);
+    type Answer = { up: IncomingMessage; socket: Duplex; head: Buffer } | { res: IncomingMessage } | { err: Error };
+    for (const gw of order) {
+      const last = gw === order[order.length - 1];
+      const url = new URL(`${gw}/a/${app}${path}`);
+      const answer = await new Promise<Answer>((resolve) => {
+        const send = url.protocol === "https:" ? httpsRequest : httpRequest;
+        // A connection of its own: it becomes the WebSocket, or closes after a refusal.
+        const r = send(url, { method: "GET", headers, agent: false, timeout: last ? Math.max(timeoutMs, 30_000) : headersTimeoutMs });
+        r.on("upgrade", (up, s, h) => resolve({ up, socket: s, head: h }));
+        r.on("response", (res) => resolve({ res }));
+        r.on("timeout", () => r.destroy(new Error(`no answer in ${last ? Math.max(timeoutMs, 30_000) : headersTimeoutMs} ms`)));
+        r.on("error", (err) => resolve({ err }));
+        r.end();
+      });
+      if ("err" in answer) {
+        opts.gateways.failed(gw, app, answer.err.message);
+        log(`[edge] ${host} (app upgrade) via ${gw}: ${answer.err.message}`);
+        continue;
+      }
+      if ("res" in answer) {
+        const res = answer.res;
+        const status = res.statusCode ?? 502;
+        const unreachable = status >= 502 && status <= 504;
+        if (unreachable) opts.gateways.failed(gw, app, String(status));
+        if (unreachable && !last) {
+          res.resume();
+          continue;
+        }
+        if (!unreachable) opts.gateways.succeeded(gw, app);
+        // The app (or a gateway too old to stream) answered without switching:
+        // pass that answer on and close.
+        let out = `HTTP/1.1 ${status} ${res.statusMessage || STATUS_CODES[status] || ""}\r\n`;
+        for (let i = 0; i < res.rawHeaders.length; i += 2) {
+          const name = res.rawHeaders[i].toLowerCase();
+          if (HOP_HEADERS.has(name) || name === "content-length") continue;
+          out += `${res.rawHeaders[i]}: ${res.rawHeaders[i + 1]}\r\n`;
+        }
+        socket.write(`${out}x-c0mpute-gateway: ${url.host}\r\nconnection: close\r\n\r\n`);
+        res.pipe(socket);
+        res.on("error", () => socket.destroy());
+        return;
+      }
+      opts.gateways.succeeded(gw, app);
+      const { up, socket: upstream, head: upHead } = answer;
+      // The request's timeout was for the answer; a WebSocket may sit quiet.
+      upstream.setTimeout?.(0);
+      let out = "HTTP/1.1 101 Switching Protocols\r\n";
+      for (let i = 0; i < up.rawHeaders.length; i += 2) out += `${up.rawHeaders[i]}: ${up.rawHeaders[i + 1]}\r\n`;
+      socket.write(`${out}\r\n`);
+      if (upHead.length) socket.write(upHead);
+      if (head.length) upstream.write(head);
+      upstream.on("error", () => socket.destroy());
+      socket.on("close", () => upstream.destroy());
+      upstream.on("close", () => socket.destroy());
+      socket.pipe(upstream);
+      upstream.pipe(socket);
+      return;
+    }
+    refuse(503, "no c0mpute gateway could reach this app just now; try again in a moment");
+  }
+
+  return Object.assign(async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const send = (status: number, text: string) => {
       res.writeHead(status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
       res.end(req.method === "HEAD" ? undefined : `${text}\n`);
@@ -1312,7 +1411,7 @@ export function createEdgeHandler(opts: EdgeHandlerOptions) {
     log(`[edge] ${host}${path}: every gateway failed ${delays.length + 1} rounds; no copy kept`);
     res.writeHead(503, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "retry-after": "30" });
     res.end(req.method === "HEAD" ? undefined : FAIL_PAGE);
-  };
+  }, { upgrade });
 }
 
 /* --------------------------------------------------------------- servers */
@@ -1347,6 +1446,9 @@ export async function startEdge(opts: EdgeServerOptions): Promise<{ https: Https
   const onRequest = (req: IncomingMessage, res: ServerResponse) => {
     handler(req, res).catch(() => { try { res.destroy(); } catch { /* gone */ } });
   };
+  const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+    handler.upgrade(req, socket, head).catch(() => { try { socket.destroy(); } catch { /* gone */ } });
+  };
 
   const https = createHttpsServer({
     SNICallback: (servername, cb) => {
@@ -1360,6 +1462,7 @@ export async function startEdge(opts: EdgeServerOptions): Promise<{ https: Https
         .catch((e: Error) => cb(e));
     },
   }, onRequest);
+  https.on("upgrade", onUpgrade);
 
   // In front of the TLS server when the edge shares :443 with an origin: the
   // TLS server itself never listens, it is handed the sockets that are ours.
@@ -1386,6 +1489,7 @@ export async function startEdge(opts: EdgeServerOptions): Promise<{ https: Https
   let http: HttpServer | null = null;
   if (opts.httpPort !== 0) {
     http = createHttpServer(onRequest);
+    http.on("upgrade", onUpgrade);
     await listen(http, opts.httpPort ?? 80);
   }
   return {

@@ -902,3 +902,54 @@ test("last good copies outlive a restart when kept on disk", async (t) => {
   assert.equal(got?.headers["content-type"], "text/html");
   assert.equal(await b.recall("site/never"), null);
 });
+
+test("a WebSocket to a name pointed at a c0mpute app is piped through a gateway's /a/<app>/", async (t) => {
+  const APP = "b4188f880e3f3b5383b5";
+  const seen: Array<{ url?: string; host: string; upgrade: string }> = [];
+  const sockets: Array<import("node:stream").Duplex> = [];
+  t.after(() => { for (const s of sockets) s.destroy(); });
+  const gw = createServer((req, res) => {
+    if (req.url === `/apps/v1/apps/${APP}`) { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ app: { app_id: APP } })); return; }
+    if (req.url?.startsWith("/apps/v1/apps/")) { res.writeHead(404, { "content-type": "application/json" }); res.end("{}"); return; }
+    res.writeHead(426); res.end("upgrade required");
+  });
+  gw.on("upgrade", (req: IncomingMessage, socket: import("node:stream").Duplex) => {
+    sockets.push(socket);
+    seen.push({ url: req.url, host: String(req.headers["x-forwarded-host"]), upgrade: String(req.headers.upgrade) });
+    if (req.url === `/a/${APP}/nope`) { socket.end("HTTP/1.1 404 Not Found\r\ncontent-length: 2\r\n\r\nno"); return; }
+    socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: abc\r\n\r\n");
+    socket.on("data", (d: Buffer) => socket.write(Buffer.from(String(d).toUpperCase())));
+  });
+  await new Promise<void>((r) => gw.listen(0, "127.0.0.1", () => r()));
+  t.after(() => { gw.closeAllConnections(); gw.close(); });
+  const gwUrl = `http://127.0.0.1:${(gw.address() as AddressInfo).port}`;
+  const sites = { site: async (name: string) => (name === "chat.app" ? APP : name === "blue.eggs" ? SITE : null) };
+  // The first gateway refuses connections: the upgrade moves on to the next.
+  const handler = createEdgeHandler({ sites, gateways: { pick: () => ["http://127.0.0.1:1", gwUrl], succeeded: () => {}, failed: () => {} } });
+  const srv = await listen((req, res) => { void handler(req, res); });
+  srv.server.on("upgrade", (req: IncomingMessage, socket: import("node:stream").Duplex, head: Buffer) => { sockets.push(socket); void handler.upgrade(req, socket, head); });
+  t.after(() => { srv.server.closeAllConnections(); srv.server.close(); });
+  const port = Number(new URL(srv.url).port);
+  const open = (host: string, path: string) => new Promise<{ status: number; socket?: import("node:stream").Duplex; headers: Record<string, unknown> }>((resolve, reject) => {
+    const r = httpRequest({ host: "127.0.0.1", port, path, agent: false, headers: { host, connection: "Upgrade", upgrade: "websocket", "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==", "sec-websocket-version": "13" } });
+    r.on("upgrade", (res, socket) => resolve({ status: 101, socket, headers: res.headers }));
+    r.on("response", (res) => { res.resume(); resolve({ status: res.statusCode ?? 0, headers: res.headers }); });
+    r.on("error", reject);
+    r.end();
+  });
+
+  const ws = await open("chat.app", "/ws?room=1");
+  assert.equal(ws.status, 101);
+  assert.equal(ws.headers["sec-websocket-accept"], "abc");
+  assert.deepEqual(seen.at(-1), { url: `/a/${APP}/ws?room=1`, host: "chat.app", upgrade: "websocket" });
+  ws.socket!.write("hello");
+  assert.equal(await new Promise<string>((r) => ws.socket!.once("data", (d: Buffer) => r(String(d)))), "HELLO");
+  ws.socket!.write("again");
+  assert.equal(await new Promise<string>((r) => ws.socket!.once("data", (d: Buffer) => r(String(d)))), "AGAIN");
+  ws.socket!.destroy();
+  // The app answers without switching: that answer is passed on.
+  assert.equal((await open("chat.app", "/nope")).status, 404);
+  // Static sites and names that are not c0mpute take no upgrades.
+  assert.equal((await open("blue.eggs", "/ws")).status, 400);
+  assert.equal((await open("nobody.here", "/ws")).status, 421);
+});

@@ -318,6 +318,13 @@ browser --TLS (Moshpit CA leaf)--> edge --HTTP--> any healthy c0mpute gateway --
 - Plain `http://` serves the same sites rather than redirecting, for the reason
   `nginx/moshpit-origin.conf` gives: a visitor without the Moshpit root gets a
   page instead of a certificate error.
+- WebSockets (any HTTP `Upgrade`) to a name pointed at a c0mpute **app** go to
+  one of our own gateways at `/a/<app>/<path>`; once the gateway answers 101 the
+  two connections are piped byte for byte (the gateway carries them to the app
+  over a libp2p stream, c0mpute #753). A gateway that cannot be reached or
+  answers 502-504 before switching is passed over; any other answer (the app's
+  404, or a gateway too old to stream) is passed on. Static sites take no
+  upgrades (400).
 
 | Variable | Default | |
 |---|---|---|
